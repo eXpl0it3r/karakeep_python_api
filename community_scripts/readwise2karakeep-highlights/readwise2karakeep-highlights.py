@@ -541,6 +541,8 @@ class ReaderCopy:
     saved_at: Optional[str]
     location: str
     path: Path
+    # Reader's own address, when url had to be made up
+    source_url: str = ""
 
 
 def load_reader_copies(csv_path: str, files_dir: str) -> dict:
@@ -578,6 +580,7 @@ def load_reader_copies(csv_path: str, files_dir: str) -> dict:
                 saved_at=row.get("Saved date") or None,
                 location=row.get("Location") or "",
                 path=path,
+                source_url=row["URL"].strip(),
             )
     return copies
 
@@ -896,6 +899,17 @@ def find_gaps(
                 skip = "" if why in (NO_MATCH, NO_URL_OR_TITLE) else why
                 gaps[copy.doc_id] = Gap(copy, copy.url, skip=skip)
                 break
+
+    # Karakeep's import rejects the made-up address of a forwarded email, so
+    # none of those in the library made it in, highlights or not
+    for copy in copies.values():
+        if (
+            copy.location != "feed"
+            and FORWARDED_EMAIL.match(copy.source_url)
+            and normalize_url(copy.url) not in index.by_url
+            and copy.doc_id not in gaps
+        ):
+            gaps[copy.doc_id] = Gap(copy, copy.url)
     # pages with highlights get Karakeep's limited recrawls first, creating a
     # bookmark doesn't use any
     return sorted(
