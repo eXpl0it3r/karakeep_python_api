@@ -47,6 +47,7 @@ python readwise2karakeep-highlights.py --reader_csv=export.csv --reader_files=Re
 The script then uses Reader's copy where Karakeep has none, before it imports the highlights:
 
 - A bookmark Karakeep couldn't crawl, or crawled without getting a reader view (Reddit blocks crawlers, for example), gets Reader's copy as its page and is crawled again from it. Its date and archive state stay as they were.
+- A bookmark whose page holds fewer of a document's highlights than Reader's copy does, e.g. because the page changed or sits behind a paywall now, gets Reader's copy too. Only as long as it has no highlights in Karakeep, they would lose their spot otherwise.
 - A document with highlights but no bookmark gets a new bookmark from Reader's copy, with Reader's title, saved date and archive state. If its title matches a bookmark that couldn't be used, e.g. several of them or one on another site, that's likely the document under another URL already, so it's reported as `skipped` instead.
 
 Emails you forwarded to Reader have no web address, so their bookmarks get a made-up one like `https://reader-forwarded-email.invalid/<id>`. The `.invalid` domain never exists, and Karakeep never fetches the address of a bookmark created from a copy, so it only serves as a name.
@@ -108,6 +109,6 @@ Every highlight ends up in the report with one of these statuses. For the ones w
 
 - Keep in mind, that only highlights on web pages can be imported. Highlights in PDFs, EPUBs and other files you uploaded to Reader have no place in Karakeep's reader view and end up as `no_bookmark` or `no_content`.
 - Note that a document only matches if Karakeep has it. The script only creates bookmarks from Reader's copy, see `reader_files`.
-- A crawl that "succeeded" on a cookie banner or a paywall still counts as crawled, so it doesn't get Reader's copy. Its highlights end up as `not_found`.
+- A crawl that "succeeded" on a cookie banner or a paywall still counts as crawled. With `reader_files`, it only gets Reader's copy if that holds more of the document's highlights, otherwise they end up as `not_found`.
 - Highlights that span images or only contain an image can't be located.
 - The prefix/suffix context needs karakeep-python-api 1.10.0 or newer, and a Karakeep version that supports it. Older Karakeep versions only get the offsets and the text.

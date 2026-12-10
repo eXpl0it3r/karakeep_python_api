@@ -585,6 +585,8 @@ class Gap:
     bookmark: Optional[object] = None
     # set when the document is left alone, with the reason
     skip: str = ""
+    # why the copy goes in, when it's not obvious
+    reason: str = ""
 
 
 def may_lack_page(bookmark) -> bool:
@@ -617,6 +619,17 @@ def replace_gap(
         skip = ""
     except Exception as e:
         skip = f"reading the bookmark failed, run again: {e}"
+    # Karakeep only finds the bookmark again by its exact URL
+    return Gap(
+        copy,
+        bookmark.content.url,
+        bookmark,
+        skip=replace_skip(bookmark, tried, shared, skip),
+    )
+
+
+def replace_skip(bookmark, tried: set, shared: set, skip: str = "") -> str:
+    """Why a bookmark must not get Reader's copy, if it mustn't."""
     # Every upload re-saves the bookmark and uses up a recrawl, for a copy
     # that already didn't work. The uploaded file alone doesn't tell, Karakeep
     # keeps it when it refuses the recrawl.
@@ -625,8 +638,53 @@ def replace_gap(
     # Karakeep would put the copy on the first of them, maybe one with a page
     if bookmark.content.url in shared:
         skip = "several bookmarks have this exact URL"
-    # Karakeep only finds the bookmark again by its exact URL
-    return Gap(copy, bookmark.content.url, bookmark, skip=skip)
+    return skip
+
+
+def count_found(quotes: list, html: str, min_score: float) -> int:
+    doc = normalize_with_map(html_to_reader_text(html))
+    return sum(1 for q in quotes if locate_highlight(q, doc, min_score, 0))
+
+
+def better_copy_gap(
+    karakeep: KarakeepAPI,
+    bookmark,
+    copy: ReaderCopy,
+    highlights: list,
+    min_score: float,
+    tried: set,
+    shared: set,
+) -> Optional[Gap]:
+    """
+    Reader's copy for a bookmark whose page holds fewer of the highlights,
+    e.g. because the page changed or sits behind a paywall now. Only while
+    the bookmark has no highlights, they would lose their spot.
+    """
+    try:
+        html = get_html_content(karakeep, bookmark)
+        if not html:
+            return None
+        quotes = [[h["text"], readwise_text_to_plain(h["text"])] for h in highlights]
+        in_karakeep = count_found(quotes, html, min_score)
+        if in_karakeep == len(quotes):
+            return None
+        reader_html = copy.path.read_text(encoding="utf-8", errors="replace")
+        in_reader = count_found(quotes, reader_html, min_score)
+        if in_reader <= in_karakeep:
+            return None
+        if karakeep.get_highlights_of_a_bookmark(bookmark.id):
+            return None
+    except Exception:
+        # nothing gets replaced on a guess
+        return None
+    return Gap(
+        copy,
+        bookmark.content.url,
+        bookmark,
+        skip=replace_skip(bookmark, tried, shared),
+        reason=f"Reader's copy has {in_reader} of the {len(quotes)} highlights, "
+        f"Karakeep's {in_karakeep}",
+    )
 
 
 def find_gaps(
@@ -637,6 +695,8 @@ def find_gaps(
     copies: dict,
     title_threshold,
     tried: Optional[set] = None,
+    min_score: float = 90.0,
+    replaced: Optional[set] = None,
 ) -> list:
     """
     Bookmarks without a reader view, and documents with highlights that have
@@ -644,6 +704,7 @@ def find_gaps(
     bookmarks where crawling Reader's copy failed before.
     """
     tried = tried or set()
+    replaced = replaced or set()
     urls = Counter(
         bm.content.url
         for bm in bookmarks
@@ -661,18 +722,38 @@ def find_gaps(
     for book in books:
         if book.get("is_deleted") or book.get("category") in NON_WEB_CATEGORIES:
             continue
-        if not any(
-            not h.get("is_deleted") and not h.get("is_discard") and h.get("text")
+        highlights = [
+            h
             for h in book.get("highlights", [])
-        ):
+            if not h.get("is_deleted") and not h.get("is_discard") and h.get("text")
+        ]
+        if not highlights:
             continue
         bookmark, why = index.find(book, title_threshold)
         book_copies = [copies[u] for u in readwise_book_urls(book) if u in copies]
         if bookmark is not None:
             with_highlights.add(bookmark.id)
-            # matched by its title, so Reader's URL isn't the bookmark's
-            if book_copies and may_lack_page(bookmark) and bookmark.id not in gaps:
-                gap = replace_gap(karakeep, bookmark, book_copies[0], tried, shared)
+            if book_copies and bookmark.id not in gaps:
+                # matched by its title, so Reader's URL isn't the bookmark's
+                gap = (
+                    replace_gap(karakeep, bookmark, book_copies[0], tried, shared)
+                    if may_lack_page(bookmark)
+                    else None
+                ) or (
+                    # Karakeep's reader view of the copy can still lack a
+                    # highlight the raw file has, a second upload won't change it
+                    None
+                    if bookmark.id in replaced
+                    else better_copy_gap(
+                        karakeep,
+                        bookmark,
+                        book_copies[0],
+                        highlights,
+                        min_score,
+                        tried,
+                        shared,
+                    )
+                )
                 if gap:
                     gaps[bookmark.id] = gap
             continue
@@ -949,7 +1030,7 @@ def fill_gaps(
         entry = {
             # stays like this if the run is interrupted during the upload
             "status": "would_upload" if dry else "uploading",
-            "detail": "",
+            "detail": gap.reason,
             "action": "replace" if gap.bookmark is not None else "create",
             "url": gap.url,
             "title": gap.copy.title,
@@ -1095,8 +1176,22 @@ def main(
                 and str(e.get("detail", "")).startswith(COPY_CRAWL_FAILED)
             )
         }
+        replaced = {
+            e.get("karakeep_bookmark_id")
+            for e in history
+            if e.get("action") == "replace"
+            and e.get("status") in ("uploaded", "still_crawling")
+        }
         gaps = find_gaps(
-            karakeep, bookmarks, books, index, copies, title_threshold, tried
+            karakeep,
+            bookmarks,
+            books,
+            index,
+            copies,
+            title_threshold,
+            tried,
+            min_score,
+            replaced,
         )
         restores = {}
         if not dry:
@@ -1229,7 +1324,12 @@ def main(
                     search_from,
                 )
                 if location is None:
-                    record(book, h, "not_found", "", bookmark, how)
+                    detail = (
+                        "Reader's copy would be uploaded"
+                        if bookmark.id in planned_ids
+                        else ""
+                    )
+                    record(book, h, "not_found", detail, bookmark, how)
                     continue
 
                 start = doc.map[location.start]
