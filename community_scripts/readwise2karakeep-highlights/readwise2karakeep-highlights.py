@@ -72,6 +72,7 @@ FORWARDED_EMAIL = re.compile(r"^mailto:reader-forwarded-email/(\w+)$", re.IGNORE
 
 # Reader names its exported documents "<title> (<document id>).html"
 READER_FILE_ID = re.compile(r"\(([0-9a-z]{26})\)\.html$")
+READER_PDF_ID = re.compile(r"\(([0-9a-z]{26})\)\.pdf$")
 POLL_INTERVAL = 5
 # report detail of a Reader copy that Karakeep couldn't crawl
 COPY_CRAWL_FAILED = "crawling Reader's copy ended with"
@@ -224,6 +225,11 @@ def web_url(url: Optional[str]) -> Optional[str]:
     """
     m = FORWARDED_EMAIL.match((url or "").strip())
     return f"https://reader-forwarded-email.invalid/{m.group(1)}" if m else url
+
+
+def is_reader_upload(url: Optional[str]) -> bool:
+    """A file uploaded to Reader, which only Readwise can serve."""
+    return "readwise.io/reader/document_raw_content/" in (url or "")
 
 
 def url_host(normalized_url: str) -> str:
@@ -574,6 +580,132 @@ def load_reader_copies(csv_path: str, files_dir: str) -> dict:
                 path=path,
             )
     return copies
+
+
+def load_reader_pdfs(csv_path: str, files_dir: str) -> list:
+    """The PDFs uploaded to Reader's library, which Reader exports as they are."""
+    files = {}
+    for path in Path(files_dir).rglob("*.pdf"):
+        m = READER_PDF_ID.search(path.name)
+        if m:
+            files[m.group(1)] = path
+    pdfs = []
+    with open(csv_path, encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            path = files.get(row.get("ID") or "")
+            location = row.get("Location") or ""
+            if path and location != "feed" and is_reader_upload(row.get("URL")):
+                pdfs.append(
+                    ReaderCopy(
+                        doc_id=row["ID"],
+                        url=row["URL"].strip(),
+                        title=(row.get("Title") or "").strip(),
+                        saved_at=row.get("Saved date") or None,
+                        location=location,
+                        path=path,
+                    )
+                )
+    return pdfs
+
+
+@dataclass
+class PdfGap:
+    """A PDF from Reader, and the bookmarks Karakeep's import made of it."""
+
+    copy: ReaderCopy
+    # Karakeep's import saved it as a link to Readwise, which only shows
+    # "Not logged in"
+    broken: Optional[object] = None
+    existing: Optional[object] = None
+
+
+def find_pdf_gaps(bookmarks: list, pdfs: list) -> list:
+    by_url = {
+        bm.content.url: bm
+        for bm in bookmarks
+        if getattr(bm.content, "type", None) == "link"
+    }
+    by_title = {
+        (bm.title or "").strip().lower(): bm
+        for bm in bookmarks
+        if getattr(bm.content, "type", None) == "asset" and bm.title
+    }
+    gaps = []
+    for pdf in pdfs:
+        gap = PdfGap(pdf, by_url.get(pdf.url), by_title.get(pdf.title.lower()))
+        if gap.existing is None or gap.broken is not None:
+            gaps.append(gap)
+    return gaps
+
+
+def upload_pdf(karakeep: KarakeepAPI, gap: PdfGap, entry: dict) -> None:
+    asset = karakeep.upload_a_new_asset(str(gap.copy.path))
+    bookmark = karakeep.create_a_new_bookmark(
+        type="asset",
+        asset_type="pdf",
+        assetId=asset.assetId,
+        fileName=gap.copy.path.name,
+        title=cut_utf16(gap.copy.title, MAX_TITLE_LENGTH) or None,
+        archived=gap.copy.location == "archive",
+        createdAt=iso_utc(gap.copy.saved_at),
+    )
+    entry["karakeep_bookmark_id"] = bookmark.id
+
+
+def fill_pdfs(
+    karakeep: KarakeepAPI,
+    gaps: list,
+    dry: bool,
+    delete_broken: bool,
+    entries: list,
+    save=lambda: None,
+) -> None:
+    """Upload Reader's PDFs and deal with the broken links Karakeep made of them."""
+    for gap in tqdm(gaps, desc="Uploading Reader's PDFs", unit="file"):
+        broken = gap.broken.id if gap.broken is not None else None
+        entry = {
+            "status": "would_upload" if dry else "uploading",
+            "detail": "",
+            "action": "create_pdf",
+            "url": gap.copy.url,
+            "title": gap.copy.title,
+            "reader_file": str(gap.copy.path),
+            "karakeep_bookmark_id": gap.existing.id if gap.existing else None,
+            "broken_bookmark_id": broken,
+        }
+        entries.append(entry)
+        if gap.existing is not None:
+            entry["status"] = "skipped"
+            entry["detail"] = "PDF already in Karakeep"
+        if dry:
+            if broken:
+                entry["detail"] = (
+                    f"would delete the broken bookmark {broken}"
+                    if delete_broken
+                    else f"the broken bookmark {broken} stays, see delete_broken"
+                )
+            continue
+        if gap.existing is None:
+            save()
+            try:
+                upload_pdf(karakeep, gap, entry)
+                entry["status"] = "uploaded"
+            except Exception as e:
+                entry["status"] = "error"
+                entry["detail"] = str(e)
+                if is_rate_limited(e):
+                    break
+                continue
+        if not broken:
+            continue
+        if not delete_broken:
+            entry["detail"] = f"the broken bookmark {broken} stays, see delete_broken"
+            continue
+        try:
+            karakeep.delete_a_bookmark(broken)
+            entry["detail"] = f"deleted the broken bookmark {broken}"
+        except Exception as e:
+            entry["detail"] = f"deleting the broken bookmark {broken} failed: {e}"
 
 
 @dataclass
@@ -1094,6 +1226,7 @@ def main(
     reader_csv: Optional[str] = None,
     reader_files: Optional[str] = None,
     crawl_timeout: float = 900,
+    delete_broken: bool = False,
 ) -> None:
     """
     Import Readwise highlights into the matching Karakeep bookmarks.
@@ -1131,16 +1264,21 @@ def main(
         Folder with Reader's exported documents, searched recursively.
     crawl_timeout : float
         Seconds to wait for Karakeep to crawl the uploaded copies.
+    delete_broken : bool
+        Delete the bookmarks Karakeep's import made of PDFs uploaded to Reader,
+        once the PDF itself is in Karakeep. They only show "Not logged in".
     """
     if bool(reader_csv) != bool(reader_files):
         raise SystemExit("reader_csv and reader_files only work together")
     copies: dict = {}
+    pdfs: list = []
     # before fetching everything, which takes a while
     if reader_files:
         if not Path(reader_csv).is_file():
             raise SystemExit(f"{reader_csv} doesn't exist")
         copies = load_reader_copies(reader_csv, reader_files)
-        print(f"Found {len(copies)} documents in Reader's export")
+        pdfs = load_reader_pdfs(reader_csv, reader_files)
+        print(f"Found {len(copies)} documents and {len(pdfs)} PDFs in Reader's export")
     refresh = refresh or bool(updated_after)
     # a real import must see bookmarks added or crawled since the dry run
     if (refresh or not dry) and Path(karakeep_path).exists():
@@ -1211,9 +1349,11 @@ def main(
         # written before each upload and at the end, even if interrupted
         try:
             fill_gaps(karakeep, gaps, dry, crawl_timeout, uploads, restores, save)
+            pdf_gaps = find_pdf_gaps(bookmarks, pdfs)
+            fill_pdfs(karakeep, pdf_gaps, dry, delete_broken, uploads, save)
         finally:
             save()
-        if not dry and gaps:
+        if not dry and (gaps or pdf_gaps):
             # the uploads created bookmarks and changed crawl states
             Path(karakeep_path).unlink(missing_ok=True)
             bookmarks = load_bookmarks_from_karakeep(karakeep, karakeep_path)
@@ -1260,6 +1400,11 @@ def main(
                 if not h.get("is_deleted") and not h.get("is_discard") and h.get("text")
             ]
             if not highlights:
+                continue
+
+            if is_reader_upload(book.get("source_url")):
+                for h in highlights:
+                    record(book, h, "skipped", "file uploaded to Reader")
                 continue
 
             # their URL (store page, episode) isn't where the highlights are

@@ -52,6 +52,8 @@ The script then uses Reader's copy where Karakeep has none, before it imports th
 
 Emails you forwarded to Reader have no web address, so their bookmarks get a made-up one like `https://reader-forwarded-email.invalid/<id>`. The `.invalid` domain never exists, and Karakeep never fetches the address of a bookmark created from a copy, so it only serves as a name.
 
+PDFs you uploaded to Reader are exported as they are. Karakeep's import can't fetch them, it saves a link to Readwise instead, which only shows "Not logged in". The script uploads the PDF itself as a PDF bookmark, with Reader's title, saved date and archive state. The broken link bookmark stays, unless you pass `--delete_broken`. Then it's deleted once the PDF is in Karakeep. Highlights in these PDFs can't be imported, Karakeep has no highlights on PDFs.
+
 Every page that has a reader view keeps Karakeep's own copy, with its screenshot and stored images. Reader's copy only has the article itself, its images still point to the original site.
 
 After uploading, the script waits up to `crawl_timeout` seconds for Karakeep to crawl the copies, then imports the highlights as usual. A dry run only lists the pages it would upload, in `readwise2karakeep_report_reader_copies_dry_run.json`. A real run adds what it did to `readwise2karakeep_report_reader_copies.json`, which keeps the bookmarks that earlier real runs created or changed, so you can always find them again. Skips and errors of earlier runs are dropped, the next run finds those pages again anyway.
@@ -72,6 +74,7 @@ Note that a Karakeep with `RATE_LIMITING_ENABLED` only allows 30 new bookmarks p
 - `reader_csv`: Reader's library export (`export.csv`), see "Pages Karakeep Couldn't Crawl". Only works together with `reader_files`.
 - `reader_files`: folder with Reader's exported documents, searched recursively.
 - `crawl_timeout`: how long to wait for Karakeep to crawl the uploaded copies, default `900` seconds.
+- `delete_broken`: delete the link bookmarks Karakeep's import made of PDFs uploaded to Reader, once the PDF is in Karakeep, default `False`.
 
 ## How It Works
 
@@ -102,12 +105,12 @@ Every highlight ends up in the report with one of these statuses. For the ones w
 - `not_found`: the bookmark was found, but the text isn't in Karakeep's copy, e.g. because the page changed or the crawler only got a cookie banner.
 - `no_bookmark`: no Karakeep bookmark matches the document.
 - `no_content`: the bookmark has no reader content (yet). With `reader_files`, `detail` says if Reader's copy would be uploaded for it, or if Karakeep is still crawling it.
-- `skipped`: Kindle books and podcasts, which have no web page to put the highlights on.
+- `skipped`: Kindle books, podcasts and files uploaded to Reader, which have no web page to put the highlights on.
 - `error`: Karakeep rejected the highlight, the message is in `detail`.
 
 ## Limitations
 
-- Keep in mind, that only highlights on web pages can be imported. Highlights in PDFs, EPUBs and other files you uploaded to Reader have no place in Karakeep's reader view and end up as `no_bookmark` or `no_content`.
+- Keep in mind, that only highlights on web pages can be imported. Highlights in PDFs and other files you uploaded to Reader have no place in Karakeep's reader view and end up as `skipped`.
 - Note that a document only matches if Karakeep has it. The script only creates bookmarks from Reader's copy, see `reader_files`.
 - A crawl that "succeeded" on a cookie banner or a paywall still counts as crawled. With `reader_files`, it only gets Reader's copy if that holds more of the document's highlights, otherwise they end up as `not_found`.
 - Highlights that span images or only contain an image can't be located.
