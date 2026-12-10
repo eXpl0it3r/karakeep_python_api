@@ -2,10 +2,12 @@
 Import highlights from Readwise (including Readwise Reader) into Karakeep.
 
 The documents themselves have to be in Karakeep already, for example through
-Karakeep's own "Readwise Reader" import. This script only adds the highlights.
+Karakeep's own "Readwise Reader" import. This script adds the highlights, and
+optionally fills pages Karakeep couldn't crawl with Reader's own copy.
 See README.md for usage.
 """
 
+import csv
 import json
 import os
 import pickle
@@ -14,6 +16,8 @@ import time
 from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -58,6 +62,18 @@ TRACKING_PARAMS = re.compile(
 DIGITS = re.compile(r"\d+")
 WHITESPACE = re.compile(r"[\s\ufeff]")
 WHITESPACE_RUN = re.compile(r"[\s\ufeff]+")
+
+# BookmarkIndex.find's reasons when nothing in Karakeep looks like the document
+NO_MATCH = "no matching bookmark"
+NO_URL_OR_TITLE = "no URL or title"
+
+# Reader names its exported documents "<title> (<document id>).html"
+READER_FILE_ID = re.compile(r"\(([0-9a-z]{26})\)\.html$")
+POLL_INTERVAL = 5
+# report detail of a Reader copy that Karakeep couldn't crawl
+COPY_CRAWL_FAILED = "crawling Reader's copy ended with"
+# MAX_BOOKMARK_TITLE_LENGTH in Karakeep's packages/shared/types/bookmarks.ts
+MAX_TITLE_LENGTH = 1000
 
 
 def retry_after_seconds(value: Optional[str]) -> float:
@@ -276,7 +292,7 @@ class BookmarkIndex:
             if t and t.strip()
         }
         if not wanted:
-            return None, "no URL or title"
+            return None, NO_URL_OR_TITLE
 
         exact = {bm.id: bm for title, bm in self.titles if title in wanted}
         if exact and not any(same_site(bm) for bm in exact.values()):
@@ -308,7 +324,7 @@ class BookmarkIndex:
         if matches:
             score, bm = next(iter(matches.values()))
             return bm, f"fuzzy title ({score / 100:.2f})"
-        return None, "no matching bookmark"
+        return None, NO_MATCH
 
 
 @dataclass
@@ -496,6 +512,462 @@ def get_html_content(karakeep: KarakeepAPI, bookmark) -> Optional[str]:
     return html
 
 
+@dataclass
+class ReaderCopy:
+    """A document of Reader's export, with the HTML Reader showed for it."""
+
+    doc_id: str
+    url: str
+    title: str
+    saved_at: Optional[str]
+    location: str
+    path: Path
+
+
+def load_reader_copies(csv_path: str, files_dir: str) -> dict:
+    """
+    Map normalized URLs to Reader's copy of the page. Reader's CSV export
+    holds the URLs, the file export the HTML, the document ID links both.
+    """
+    if not Path(files_dir).is_dir():
+        raise SystemExit(f"{files_dir} isn't a folder, unzip Reader's export first")
+    files = {}
+    for path in Path(files_dir).rglob("*.html"):
+        m = READER_FILE_ID.search(path.name)
+        if m:
+            files[m.group(1)] = path
+    if not files:
+        raise SystemExit(f"{files_dir} has no documents exported from Reader")
+
+    copies: dict = {}
+    with open(csv_path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if not {"ID", "URL"} <= set(reader.fieldnames or []):
+            raise SystemExit(f"{csv_path} isn't Reader's library export")
+        for row in reader:
+            path = files.get(row.get("ID") or "")
+            url = normalize_url(row.get("URL"))
+            if not path or not url:
+                continue
+            # the library entry of a page wins over its feed copy
+            if url in copies and copies[url].location != "feed":
+                continue
+            copies[url] = ReaderCopy(
+                doc_id=row["ID"],
+                url=row["URL"].strip(),
+                title=(row.get("Title") or "").strip(),
+                saved_at=row.get("Saved date") or None,
+                location=row.get("Location") or "",
+                path=path,
+            )
+    return copies
+
+
+@dataclass
+class Gap:
+    """A page that gets Reader's copy, either into a bookmark or as a new one."""
+
+    copy: ReaderCopy
+    url: str
+    bookmark: Optional[object] = None
+    # set when the document is left alone, with the reason
+    skip: str = ""
+
+
+def crawl_failed(bookmark) -> bool:
+    content = bookmark.content
+    return (
+        getattr(content, "type", None) == "link"
+        and getattr(content, "crawlStatus", None) == "failure"
+    )
+
+
+def replace_gap(
+    karakeep: KarakeepAPI, bookmark, copy: ReaderCopy, tried: set, shared: set
+) -> Optional[Gap]:
+    """
+    The gap of a bookmark whose crawl failed, None if it still has a page.
+    tried holds the bookmarks where crawling Reader's copy failed before,
+    shared the URLs several bookmarks have.
+    """
+    # a failed re-crawl keeps the page of the crawl before, and the
+    # highlights on it
+    try:
+        if get_html_content(karakeep, bookmark):
+            return None
+        skip = ""
+    except Exception as e:
+        skip = f"reading the bookmark failed, run again: {e}"
+    # Every upload re-saves the bookmark and uses up a recrawl, for a copy
+    # that already didn't work. The uploaded file alone doesn't tell, Karakeep
+    # keeps it when it refuses the recrawl.
+    if bookmark.id in tried:
+        skip = "Karakeep couldn't crawl the uploaded copy either"
+    # Karakeep would put the copy on the first of them, maybe one with a page
+    if bookmark.content.url in shared:
+        skip = "several bookmarks have this exact URL"
+    # Karakeep only finds the bookmark again by its exact URL
+    return Gap(copy, bookmark.content.url, bookmark, skip=skip)
+
+
+def find_gaps(
+    karakeep: KarakeepAPI,
+    bookmarks: list,
+    books: list,
+    index: BookmarkIndex,
+    copies: dict,
+    title_threshold,
+    tried: Optional[set] = None,
+) -> list:
+    """
+    Bookmarks whose crawl failed, and documents with highlights that have no
+    bookmark at all, as far as Reader has a copy of them. tried holds the
+    bookmarks where crawling Reader's copy failed before.
+    """
+    tried = tried or set()
+    urls = Counter(
+        bm.content.url
+        for bm in bookmarks
+        if getattr(bm.content, "type", None) == "link"
+    )
+    shared = {url for url, count in urls.items() if count > 1}
+    gaps: dict = {}
+    with_highlights: set = set()
+    for bm in bookmarks:
+        copy = copies.get(normalize_url(bm.content.url)) if crawl_failed(bm) else None
+        gap = replace_gap(karakeep, bm, copy, tried, shared) if copy else None
+        if gap:
+            gaps[bm.id] = gap
+
+    for book in books:
+        if book.get("is_deleted") or book.get("category") in NON_WEB_CATEGORIES:
+            continue
+        if not any(
+            not h.get("is_deleted") and not h.get("is_discard") and h.get("text")
+            for h in book.get("highlights", [])
+        ):
+            continue
+        bookmark, why = index.find(book, title_threshold)
+        book_copies = [copies[u] for u in readwise_book_urls(book) if u in copies]
+        if bookmark is not None:
+            with_highlights.add(bookmark.id)
+            # matched by its title, so Reader's URL isn't the bookmark's
+            if book_copies and crawl_failed(bookmark) and bookmark.id not in gaps:
+                gap = replace_gap(karakeep, bookmark, book_copies[0], tried, shared)
+                if gap:
+                    gaps[bookmark.id] = gap
+            continue
+        for copy in book_copies:
+            if copy.doc_id not in gaps:
+                # a title match, even an unclear one, is likely the
+                # document under another URL already
+                skip = "" if why in (NO_MATCH, NO_URL_OR_TITLE) else why
+                gaps[copy.doc_id] = Gap(copy, copy.url, skip=skip)
+                break
+    # pages with highlights get Karakeep's limited recrawls first, creating a
+    # bookmark doesn't use any
+    return sorted(
+        gaps.values(),
+        key=lambda gap: (
+            gap.bookmark is not None and gap.bookmark.id not in with_highlights
+        ),
+    )
+
+
+def reader_copy_document(copy: ReaderCopy) -> bytes:
+    """
+    Reader exports the article body only. Without a title Karakeep's crawler
+    has nothing to name the bookmark by.
+    """
+    html = copy.path.read_text(encoding="utf-8", errors="replace")
+    if "<html" not in html[:1000].lower():
+        html = (
+            '<!DOCTYPE html>\n<html><head><meta charset="utf-8">'
+            f"<title>{escape(copy.title)}</title></head>\n"
+            f"<body><article>\n{html}\n</article></body></html>\n"
+        )
+    return html.encode("utf-8")
+
+
+def post_reader_copy(karakeep: KarakeepAPI, gap: Gap) -> dict:
+    # Karakeep's SingleFile endpoint is the only way to recrawl one bookmark,
+    # and the client has no method for it
+    return karakeep._call(
+        "POST",
+        "bookmarks/singlefile",
+        params={"ifexists": "overwrite-recrawl"},
+        files={
+            "url": (None, gap.url),
+            "file": (
+                f"{gap.copy.doc_id}.html",
+                reader_copy_document(gap.copy),
+                "text/html",
+            ),
+        },
+    )
+
+
+def iso_utc(value: Optional[str]) -> Optional[str]:
+    """Reader's "2022-12-16 10:21:48.897000+00:00" as plain ISO 8601 in UTC."""
+    try:
+        moment = datetime.fromisoformat((value or "").strip())
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    moment = moment.astimezone(timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
+def cut_utf16(text: str, length: int) -> str:
+    """Karakeep checks lengths in UTF-16 code units, emoji count twice."""
+    data = text.encode("utf-16-le")[: 2 * length]
+    # a cut through a surrogate pair leaves half an emoji, drop it
+    return data.decode("utf-16-le", errors="ignore")
+
+
+def update_bookmark(karakeep: KarakeepAPI, entry: dict, update: dict) -> None:
+    """A failed update stays in the report entry, the next run retries it."""
+    entry["pending_update"] = update
+    try:
+        karakeep.update_a_bookmark(entry["karakeep_bookmark_id"], update)
+    except Exception as e:
+        # a deleted bookmark won't come back, retrying it is pointless
+        if getattr(e, "status_code", None) == 404:
+            del entry["pending_update"]
+        entry["update_error"] = str(e)
+        return
+    del entry["pending_update"]
+
+
+def upload_reader_copy(
+    karakeep: KarakeepAPI,
+    gap: Gap,
+    entry: dict,
+    restore: Optional[dict] = None,
+    save=lambda: None,
+) -> None:
+    """
+    Store Reader's copy as the page of the bookmark and crawl it again from
+    that copy, or create the bookmark from it. The report entry gets the
+    bookmark ID as soon as it exists. restore overrides the date and archive
+    state the bookmark goes back to. save writes the report, it runs once the
+    entry holds what the next run needs if this one dies during the upload.
+    """
+    if gap.bookmark is not None:
+        # Saving the URL again unarchives the bookmark and moves it to the top,
+        # before Karakeep accepts or refuses the recrawl
+        restore = restore or {
+            "createdAt": gap.bookmark.createdAt,
+            "archived": gap.bookmark.archived,
+        }
+        # in the report before the upload, an interrupted run still has it
+        entry["pending_update"] = restore
+        save()
+        unanswered = False
+        try:
+            saved_to = post_reader_copy(karakeep, gap).get("id")
+            if saved_to != gap.bookmark.id:
+                raise RuntimeError(f"Karakeep put the copy on bookmark {saved_to}")
+        except BaseException as e:
+            # Without a response Karakeep may still be working on the upload
+            # and re-save the bookmark after the restore, so the next run
+            # restores it again.
+            unanswered = getattr(e, "status_code", None) is None
+            raise
+        finally:
+            update_bookmark(karakeep, entry, restore)
+            if unanswered:
+                entry["pending_update"] = restore
+        return
+
+    update = {"archived": gap.copy.location == "archive"}
+    if gap.copy.title:
+        update["title"] = cut_utf16(gap.copy.title, MAX_TITLE_LENGTH)
+    saved_at = iso_utc(gap.copy.saved_at)
+    if saved_at:
+        update["createdAt"] = saved_at
+    # Karakeep may create the bookmark even if the response never arrives,
+    # the next run then finds it by its URL
+    entry["pending_update"] = update
+    save()
+    entry["karakeep_bookmark_id"] = post_reader_copy(karakeep, gap)["id"]
+    update_bookmark(karakeep, entry, update)
+
+
+def wait_for_crawls(karakeep: KarakeepAPI, bookmark_ids: list, timeout: float) -> dict:
+    """
+    Crawl status of each bookmark once none is pending or timeout is up, or
+    the error if it couldn't be read several times in a row.
+    """
+    status = {id_: "pending" for id_ in bookmark_ids}
+    failures: Counter = Counter()
+    deadline = time.monotonic() + timeout
+    with tqdm(total=len(status), desc="Waiting for Karakeep's crawler") as pbar:
+        while time.monotonic() < deadline:
+            pending = [id_ for id_, s in status.items() if s == "pending"]
+            if not pending:
+                break
+            time.sleep(POLL_INTERVAL)
+            for id_ in pending:
+                try:
+                    bm = karakeep.get_a_single_bookmark(id_, include_content=False)
+                except Exception as e:
+                    failures[id_] += 1
+                    if failures[id_] >= MAX_RETRIES:
+                        status[id_] = f"unknown, reading the bookmark failed: {e}"
+                        pbar.update(1)
+                    continue
+                failures[id_] = 0
+                status[id_] = getattr(bm.content, "crawlStatus", None) or "pending"
+                if status[id_] != "pending":
+                    pbar.update(1)
+    return status
+
+
+def is_rate_limited(error: Exception) -> bool:
+    # the message holds the URL and the response, where any number can show up
+    message = str(error).lower()
+    return (
+        getattr(error, "status_code", None) == 429
+        or "too many requests" in message
+        or "rate limit" in message
+    )
+
+
+def write_json(path: Path, data) -> None:
+    """Replaces the file in one step, a crash leaves the old one behind."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_upload_history(report_file: Path) -> list:
+    """The entries of the earlier real runs, which hold the created bookmarks."""
+    if not report_file.exists():
+        return []
+    try:
+        previous = json.loads(report_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = None
+    if not isinstance(previous, list):
+        # overwriting it would lose what earlier runs changed
+        raise SystemExit(
+            f"{report_file} can't be read, fix it or move it away. It lists the "
+            "bookmarks earlier runs created or changed."
+        )
+    return [entry for entry in previous if isinstance(entry, dict)]
+
+
+def worth_keeping(entry: dict) -> bool:
+    """
+    An entry of an earlier run that still says something: a bookmark the
+    script changed, an update it still owes, or a copy Karakeep couldn't
+    crawl. Skips and other errors are found again by the next run.
+    """
+    return bool(
+        entry.get("pending_update")
+        or entry.get("status") in ("uploaded", "still_crawling")
+        or str(entry.get("detail", "")).startswith(COPY_CRAWL_FAILED)
+    )
+
+
+def retry_pending_updates(
+    karakeep: KarakeepAPI, history: list, bookmarks: list
+) -> None:
+    """Try the bookmark updates that failed in earlier runs again."""
+    # only a bookmark the upload created, not one saved some other way since
+    uploaded = {
+        bm.content.url: bm
+        for bm in bookmarks
+        if getattr(bm, "source", None) == "singlefile"
+        and getattr(bm.content, "type", None) == "link"
+    }
+    for entry in history:
+        update = entry.pop("pending_update", None)
+        if not update:
+            continue
+        entry.pop("update_error", None)
+        if not entry.get("karakeep_bookmark_id"):
+            bookmark = uploaded.get(entry.get("url"))
+            if bookmark is None:
+                # the interrupted upload never created it
+                entry["detail"] = "bookmark was never created"
+                continue
+            entry["karakeep_bookmark_id"] = bookmark.id
+            entry["status"] = "uploaded"
+        update_bookmark(karakeep, entry, update)
+        if "pending_update" not in entry:
+            entry["detail"] = "bookmark updated on a later run"
+
+
+def fill_gaps(
+    karakeep: KarakeepAPI,
+    gaps: list,
+    dry: bool,
+    crawl_timeout: float,
+    entries: list,
+    restores: Optional[dict] = None,
+    save=lambda: None,
+) -> None:
+    """
+    Upload Reader's copies, with one report entry per page in entries.
+    restores maps bookmark IDs to the date and archive state they go back to,
+    save writes the report before each upload.
+    """
+    uploaded = {}
+    rate_limited = False
+    for gap in tqdm(gaps, desc="Uploading Reader copies", unit="page"):
+        entry = {
+            # stays like this if the run is interrupted during the upload
+            "status": "would_upload" if dry else "uploading",
+            "detail": "",
+            "action": "replace" if gap.bookmark is not None else "create",
+            "url": gap.url,
+            "title": gap.copy.title,
+            "reader_file": str(gap.copy.path),
+            "karakeep_bookmark_id": gap.bookmark.id if gap.bookmark else None,
+        }
+        entries.append(entry)
+        if gap.skip:
+            entry["status"] = "skipped"
+            entry["detail"] = gap.skip
+            continue
+        if dry:
+            continue
+        # Every refused upload still stores the file, and a refused recrawl
+        # re-saves the bookmark, which then needs restoring. So stop asking
+        # until the limit is over.
+        if rate_limited:
+            entry["status"] = "error"
+            entry["detail"] = "Karakeep's rate limit was hit, run again later"
+            continue
+        try:
+            upload_reader_copy(
+                karakeep,
+                gap,
+                entry,
+                (restores or {}).get(entry["karakeep_bookmark_id"]),
+                save,
+            )
+            entry["status"] = "uploaded"
+            uploaded[entry["karakeep_bookmark_id"]] = entry
+        except Exception as e:
+            entry["status"] = "error"
+            entry["detail"] = str(e)
+            rate_limited = rate_limited or is_rate_limited(e)
+
+    if uploaded:
+        status = wait_for_crawls(karakeep, list(uploaded), crawl_timeout)
+        for id_, entry in uploaded.items():
+            if status[id_] == "pending":
+                entry["status"] = "still_crawling"
+                entry["detail"] = "run again once Karakeep is done"
+            elif status[id_] != "success":
+                entry["status"] = "error"
+                entry["detail"] = f"{COPY_CRAWL_FAILED} '{status[id_]}'"
+
+
 def main(
     readwise_export: str = "./readwise_export.json",
     karakeep_path: str = "./karakeep_bookmarks.temp",
@@ -506,6 +978,9 @@ def main(
     title_threshold: float = 0.95,
     mark_imported: bool = True,
     report_path: str = "./readwise2karakeep_report.json",
+    reader_csv: Optional[str] = None,
+    reader_files: Optional[str] = None,
+    crawl_timeout: float = 900,
 ) -> None:
     """
     Import Readwise highlights into the matching Karakeep bookmarks.
@@ -536,7 +1011,23 @@ def main(
         Add a line linking to the Readwise highlight to each highlight's note.
     report_path : str
         Where to write the per-highlight report.
+    reader_csv : str, optional
+        Reader's library export (export.csv). Together with reader_files,
+        pages Karakeep couldn't crawl get Reader's copy before the import.
+    reader_files : str, optional
+        Folder with Reader's exported documents, searched recursively.
+    crawl_timeout : float
+        Seconds to wait for Karakeep to crawl the uploaded copies.
     """
+    if bool(reader_csv) != bool(reader_files):
+        raise SystemExit("reader_csv and reader_files only work together")
+    copies: dict = {}
+    # before fetching everything, which takes a while
+    if reader_files:
+        if not Path(reader_csv).is_file():
+            raise SystemExit(f"{reader_csv} doesn't exist")
+        copies = load_reader_copies(reader_csv, reader_files)
+        print(f"Found {len(copies)} documents in Reader's export")
     refresh = refresh or bool(updated_after)
     # a real import must see bookmarks added or crawled since the dry run
     if (refresh or not dry) and Path(karakeep_path).exists():
@@ -545,7 +1036,67 @@ def main(
 
     # the script works with the validated models, whatever the environment says
     karakeep = KarakeepAPI(verbose=False, disable_response_validation=False)
-    index = BookmarkIndex(load_bookmarks_from_karakeep(karakeep, karakeep_path))
+    bookmarks = load_bookmarks_from_karakeep(karakeep, karakeep_path)
+    index = BookmarkIndex(bookmarks)
+
+    # this run's entries, and the earlier real runs' ones
+    uploads: list = []
+    history: list = []
+    stem = Path(report_path).stem
+    upload_history = Path(report_path).with_name(stem + "_reader_copies.json")
+    # a dry run must not replace the record of what real runs changed
+    upload_report = (
+        Path(report_path).with_name(stem + "_reader_copies_dry_run.json")
+        if dry
+        else upload_history
+    )
+    if reader_files:
+        history = load_upload_history(upload_history)
+        # a copy that was still crawling has had its chance too, a page that
+        # still lacks a reader view now didn't get one from it
+        tried = {
+            e.get("karakeep_bookmark_id")
+            for e in history
+            if e.get("status") == "still_crawling"
+            or (
+                e.get("status") == "error"
+                and str(e.get("detail", "")).startswith(COPY_CRAWL_FAILED)
+            )
+        }
+        gaps = find_gaps(
+            karakeep, bookmarks, books, index, copies, title_threshold, tried
+        )
+        restores = {}
+        if not dry:
+            # the bookmark list was read while these updates were still
+            # missing, so its dates and archive states are the wrong ones
+            restores = {
+                e["karakeep_bookmark_id"]: e["pending_update"]
+                for e in history
+                if e.get("karakeep_bookmark_id") and e.get("pending_update")
+            }
+            retry_pending_updates(karakeep, history, bookmarks)
+        kept = [e for e in history if worth_keeping(e)]
+
+        def save() -> None:
+            write_json(upload_report, uploads if dry else kept + uploads)
+
+        # written before each upload and at the end, even if interrupted
+        try:
+            fill_gaps(karakeep, gaps, dry, crawl_timeout, uploads, restores, save)
+        finally:
+            save()
+        if not dry and gaps:
+            # the uploads created bookmarks and changed crawl states
+            Path(karakeep_path).unlink(missing_ok=True)
+            bookmarks = load_bookmarks_from_karakeep(karakeep, karakeep_path)
+            index = BookmarkIndex(bookmarks)
+    planned_urls = {
+        normalize_url(u["url"]) for u in uploads if u["status"] == "would_upload"
+    }
+    planned_ids = {
+        u["karakeep_bookmark_id"] for u in uploads if u["status"] == "would_upload"
+    }
 
     report: list = []
 
@@ -592,6 +1143,8 @@ def main(
 
             bookmark, how = index.find(book, title_threshold)
             if bookmark is None:
+                if planned_urls & set(readwise_book_urls(book)):
+                    how += ", Reader's copy would be uploaded"
                 for h in highlights:
                     record(book, h, "no_bookmark", how)
                 continue
@@ -616,15 +1169,14 @@ def main(
                     )
                 continue
             if not html:
+                if bookmark.id in planned_ids:
+                    detail = "no reader content, Reader's copy would be uploaded"
+                elif getattr(bookmark.content, "crawlStatus", None) == "pending":
+                    detail = "Karakeep is still crawling it, run again later"
+                else:
+                    detail = "bookmark has no reader content"
                 for h in highlights:
-                    record(
-                        book,
-                        h,
-                        "no_content",
-                        "bookmark has no reader content",
-                        bookmark,
-                        how,
-                    )
+                    record(book, h, "no_content", detail, bookmark, how)
                 continue
 
             raw_text = html_to_reader_text(html)
@@ -697,6 +1249,18 @@ def main(
         Path(report_path).write_text(
             json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8"
         )
+
+    if uploads:
+        print(f"\n{len(uploads)} Reader copies:")
+        for status, count in Counter(u["status"] for u in uploads).most_common():
+            print(f"  {status}: {count}")
+        pending = sum(1 for u in history + uploads if u.get("pending_update"))
+        if pending:
+            print(
+                f"  ({pending} bookmarks still need their date, archive state or "
+                "title set, the next run retries them)"
+            )
+        print(f"Written to {upload_report}")
 
     counts = Counter(r["status"] for r in report)
     fuzzy = sum(

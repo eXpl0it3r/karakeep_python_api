@@ -36,6 +36,25 @@ Running it again is safe. A highlight that overlaps an existing one on the same 
 python readwise2karakeep-highlights.py --dry=False --updated_after=2026-12-01
 ```
 
+## Pages Karakeep Couldn't Crawl
+
+Reader keeps its own copy of every document, and its export has both parts: the library as `export.csv` and the documents as `Reader_Uploaded_Files.zip`, one HTML file per document. Unzip the latter and pass both:
+
+```bash
+python readwise2karakeep-highlights.py --reader_csv=export.csv --reader_files=Reader_Uploaded_Files
+```
+
+The script then uses Reader's copy where Karakeep has none, before it imports the highlights:
+
+- A bookmark whose crawl failed gets Reader's copy as its page and is crawled again from it. Its date and archive state stay as they were.
+- A document with highlights but no bookmark gets a new bookmark from Reader's copy, with Reader's title, saved date and archive state. If its title matches a bookmark that couldn't be used, e.g. several of them or one on another site, that's likely the document under another URL already, so it's reported as `skipped` instead.
+
+Everything Karakeep could crawl keeps Karakeep's own copy, with its screenshot and stored images. Reader's copy only has the article itself, its images still point to the original site.
+
+After uploading, the script waits up to `crawl_timeout` seconds for Karakeep to crawl the copies, then imports the highlights as usual. A dry run only lists the pages it would upload, in `readwise2karakeep_report_reader_copies_dry_run.json`. A real run adds what it did to `readwise2karakeep_report_reader_copies.json`, which keeps the bookmarks that earlier real runs created or changed, so you can always find them again. Skips and errors of earlier runs are dropped, the next run finds those pages again anyway.
+
+Note that a Karakeep with `RATE_LIMITING_ENABLED` only allows 30 new bookmarks per minute and 200 re-crawls per 30 minutes, and each upload counts as both. Once Karakeep refuses one, the script stops uploading and reports the rest as `error`, just run it again later. Pages that got their copy aren't uploaded again, even if Karakeep couldn't crawl it. Keep in mind, that new bookmarks are only created for documents in the Readwise export the run uses, so retry without `updated_after`. If setting a bookmark's date, archive state or title fails, the entry keeps it as `pending_update` with the error in `update_error`, and the next real run with `reader_files` tries again.
+
 ## Parameters
 
 - `readwise_export`: JSON file with the Readwise export, default `./readwise_export.json`. It's fetched with `READWISE_TOKEN` when it doesn't exist and reused when it does, so dry runs don't hit the Readwise API every time. A run with `updated_after` doesn't touch it.
@@ -47,6 +66,9 @@ python readwise2karakeep-highlights.py --dry=False --updated_after=2026-12-01
 - `title_threshold`: minimum similarity (0 to 1) to match a document by its title when no URL matches, default `0.95`.
 - `mark_imported`: add `Imported from Readwise: <link to the highlight>` to each highlight's note, default `True`. With it, imported highlights are easy to find and remove again.
 - `report_path`: where the per-highlight report goes, default `./readwise2karakeep_report.json`.
+- `reader_csv`: Reader's library export (`export.csv`), see "Pages Karakeep Couldn't Crawl". Only works together with `reader_files`.
+- `reader_files`: folder with Reader's exported documents, searched recursively.
+- `crawl_timeout`: how long to wait for Karakeep to crawl the uploaded copies, default `900` seconds.
 
 ## How It Works
 
@@ -76,13 +98,14 @@ Every highlight ends up in the report with one of these statuses. For the ones w
 - `already_exists`: the bookmark already has this highlight, i.e. the same text on an overlapping spot. If the text occurs only once in the document, the same text anywhere on the bookmark counts.
 - `not_found`: the bookmark was found, but the text isn't in Karakeep's copy, e.g. because the page changed or the crawler only got a cookie banner.
 - `no_bookmark`: no Karakeep bookmark matches the document.
-- `no_content`: the bookmark has no reader content (yet).
+- `no_content`: the bookmark has no reader content (yet). With `reader_files`, `detail` says if Reader's copy would be uploaded for it, or if Karakeep is still crawling it.
 - `skipped`: Kindle books and podcasts, which have no web page to put the highlights on.
 - `error`: Karakeep rejected the highlight, the message is in `detail`.
 
 ## Limitations
 
 - Keep in mind, that only highlights on web pages can be imported. Highlights in PDFs, EPUBs and other files you uploaded to Reader have no place in Karakeep's reader view and end up as `no_bookmark` or `no_content`.
-- Note that a document only matches if Karakeep has it, the script doesn't create bookmarks.
+- Note that a document only matches if Karakeep has it. The script only creates bookmarks from Reader's copy, see `reader_files`.
+- A crawl that "succeeded" on a cookie banner or a paywall still counts as crawled, so it doesn't get Reader's copy. Its highlights end up as `not_found`.
 - Highlights that span images or only contain an image can't be located.
 - The prefix/suffix context needs karakeep-python-api 1.10.0 or newer, and a Karakeep version that supports it. Older Karakeep versions only get the offsets and the text.
