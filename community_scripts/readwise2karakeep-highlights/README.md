@@ -49,6 +49,8 @@ The script then uses Reader's copy where Karakeep has none, before it imports th
 - A bookmark Karakeep couldn't crawl, or crawled without getting a reader view (Reddit blocks crawlers, for example), gets Reader's copy as its page and is crawled again from it. Its date and archive state stay as they were.
 - A document with highlights but no bookmark gets a new bookmark from Reader's copy, with Reader's title, saved date and archive state. If its title matches a bookmark that couldn't be used, e.g. several of them or one on another site, that's likely the document under another URL already, so it's reported as `skipped` instead.
 
+Emails you forwarded to Reader have no web address, so their bookmarks get a made-up one like `https://reader-forwarded-email.invalid/<id>`. The `.invalid` domain never exists, and Karakeep never fetches the address of a bookmark created from a copy, so it only serves as a name.
+
 Every page that has a reader view keeps Karakeep's own copy, with its screenshot and stored images. Reader's copy only has the article itself, its images still point to the original site.
 
 After uploading, the script waits up to `crawl_timeout` seconds for Karakeep to crawl the copies, then imports the highlights as usual. A dry run only lists the pages it would upload, in `readwise2karakeep_report_reader_copies_dry_run.json`. A real run adds what it did to `readwise2karakeep_report_reader_copies.json`, which keeps the bookmarks that earlier real runs created or changed, so you can always find them again. Skips and errors of earlier runs are dropped, the next run finds those pages again anyway.

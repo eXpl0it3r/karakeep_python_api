@@ -67,6 +67,9 @@ WHITESPACE_RUN = re.compile(r"[\s\ufeff]+")
 NO_MATCH = "no matching bookmark"
 NO_URL_OR_TITLE = "no URL or title"
 
+# Reader's address for an email forwarded to it
+FORWARDED_EMAIL = re.compile(r"^mailto:reader-forwarded-email/(\w+)$", re.IGNORECASE)
+
 # Reader names its exported documents "<title> (<document id>).html"
 READER_FILE_ID = re.compile(r"\(([0-9a-z]{26})\)\.html$")
 POLL_INTERVAL = 5
@@ -213,6 +216,16 @@ def normalize_url(url: Optional[str]) -> Optional[str]:
     return urlunsplit(("", host, parts.path.rstrip("/"), query, fragment))
 
 
+def web_url(url: Optional[str]) -> Optional[str]:
+    """
+    A forwarded email has no web address, but Karakeep only takes http and
+    https. The reserved .invalid domain never resolves, and Karakeep never
+    fetches the URL of a bookmark created from an uploaded copy.
+    """
+    m = FORWARDED_EMAIL.match((url or "").strip())
+    return f"https://reader-forwarded-email.invalid/{m.group(1)}" if m else url
+
+
 def url_host(normalized_url: str) -> str:
     return urlsplit("http:" + normalized_url).hostname or ""
 
@@ -221,7 +234,7 @@ def readwise_book_urls(book: dict) -> list:
     """Normalized URLs of a Readwise document, without links back to Readwise."""
     urls = []
     for key in ("source_url", "unique_url"):
-        url = book.get(key)
+        url = web_url(book.get(key))
         if not url:
             continue
         try:
@@ -546,7 +559,7 @@ def load_reader_copies(csv_path: str, files_dir: str) -> dict:
             raise SystemExit(f"{csv_path} isn't Reader's library export")
         for row in reader:
             path = files.get(row.get("ID") or "")
-            url = normalize_url(row.get("URL"))
+            url = normalize_url(web_url(row.get("URL")))
             if not path or not url:
                 continue
             # the library entry of a page wins over its feed copy
@@ -554,7 +567,7 @@ def load_reader_copies(csv_path: str, files_dir: str) -> dict:
                 continue
             copies[url] = ReaderCopy(
                 doc_id=row["ID"],
-                url=row["URL"].strip(),
+                url=web_url(row["URL"].strip()),
                 title=(row.get("Title") or "").strip(),
                 saved_at=row.get("Saved date") or None,
                 location=row.get("Location") or "",
