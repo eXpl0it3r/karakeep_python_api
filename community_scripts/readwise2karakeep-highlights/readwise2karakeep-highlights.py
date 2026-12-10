@@ -574,11 +574,17 @@ class Gap:
     skip: str = ""
 
 
-def crawl_failed(bookmark) -> bool:
+def may_lack_page(bookmark) -> bool:
+    """
+    A link Karakeep couldn't crawl, or crawled without getting a reader view
+    (Reddit, for example). The list leaves out inline content, so only
+    get_html_content can tell for sure.
+    """
     content = bookmark.content
     return (
         getattr(content, "type", None) == "link"
-        and getattr(content, "crawlStatus", None) == "failure"
+        and getattr(content, "crawlStatus", None) in ("failure", "success")
+        and not getattr(content, "contentAssetId", None)
     )
 
 
@@ -586,11 +592,11 @@ def replace_gap(
     karakeep: KarakeepAPI, bookmark, copy: ReaderCopy, tried: set, shared: set
 ) -> Optional[Gap]:
     """
-    The gap of a bookmark whose crawl failed, None if it still has a page.
+    The gap of a bookmark without a reader view, None if it has one.
     tried holds the bookmarks where crawling Reader's copy failed before,
     shared the URLs several bookmarks have.
     """
-    # a failed re-crawl keeps the page of the crawl before, and the
+    # a failed re-crawl also keeps the page of the crawl before, and the
     # highlights on it
     try:
         if get_html_content(karakeep, bookmark):
@@ -620,8 +626,8 @@ def find_gaps(
     tried: Optional[set] = None,
 ) -> list:
     """
-    Bookmarks whose crawl failed, and documents with highlights that have no
-    bookmark at all, as far as Reader has a copy of them. tried holds the
+    Bookmarks without a reader view, and documents with highlights that have
+    no bookmark at all, as far as Reader has a copy of them. tried holds the
     bookmarks where crawling Reader's copy failed before.
     """
     tried = tried or set()
@@ -634,7 +640,7 @@ def find_gaps(
     gaps: dict = {}
     with_highlights: set = set()
     for bm in bookmarks:
-        copy = copies.get(normalize_url(bm.content.url)) if crawl_failed(bm) else None
+        copy = copies.get(normalize_url(bm.content.url)) if may_lack_page(bm) else None
         gap = replace_gap(karakeep, bm, copy, tried, shared) if copy else None
         if gap:
             gaps[bm.id] = gap
@@ -652,7 +658,7 @@ def find_gaps(
         if bookmark is not None:
             with_highlights.add(bookmark.id)
             # matched by its title, so Reader's URL isn't the bookmark's
-            if book_copies and crawl_failed(bookmark) and bookmark.id not in gaps:
+            if book_copies and may_lack_page(bookmark) and bookmark.id not in gaps:
                 gap = replace_gap(karakeep, bookmark, book_copies[0], tried, shared)
                 if gap:
                     gaps[bookmark.id] = gap
@@ -825,6 +831,15 @@ def wait_for_crawls(karakeep: KarakeepAPI, bookmark_ids: list, timeout: float) -
     return status
 
 
+def has_reader_view(karakeep: KarakeepAPI, bookmark_id: str) -> bool:
+    try:
+        bookmark = karakeep.get_a_single_bookmark(bookmark_id, include_content=False)
+        return bool(get_html_content(karakeep, bookmark))
+    except Exception:
+        # can't tell, the next run checks the bookmark again anyway
+        return True
+
+
 def is_rate_limited(error: Exception) -> bool:
     # the message holds the URL and the response, where any number can show up
     message = str(error).lower()
@@ -966,6 +981,10 @@ def fill_gaps(
             elif status[id_] != "success":
                 entry["status"] = "error"
                 entry["detail"] = f"{COPY_CRAWL_FAILED} '{status[id_]}'"
+            elif not has_reader_view(karakeep, id_):
+                # counts as failed too, or every run would upload it again
+                entry["status"] = "error"
+                entry["detail"] = f"{COPY_CRAWL_FAILED} 'no reader view'"
 
 
 def main(
